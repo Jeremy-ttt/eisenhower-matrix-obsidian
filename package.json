@@ -3,6 +3,9 @@
   "version": "1.3.0",
   "description": "Eisenhower Matrix plugin for Obsidian",
   "main": "main.js",
+  "scripts": {
+    "test": "node --test"
+  },
   "license": "MIT",
   "author": "Amador Rosa"
 }

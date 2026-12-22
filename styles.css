@@ -551,6 +551,13 @@
   color: var(--text-normal);
 }
 
+.badge-completed {
+  background: rgba(var(--color-green-rgb), 0.14);
+  color: var(--color-green);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 /* ─── Overdue alert ───────────────────────────────────────── */
 
 .badge-overdue {
