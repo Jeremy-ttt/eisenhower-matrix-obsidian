@@ -21,6 +21,7 @@ const VIEW_TYPE = "eisenhower-matrix-view";
 const DEFAULT_SETTINGS = {
   dataFile: "Eisenhower Matrix.md",
   autoCompleteEliminate: true,
+  completionTimestampFormat: "datetime",
 };
 
 const QUADRANTS = [
@@ -79,6 +80,28 @@ function localDate(offsetDays = 0) {
   return `${d.getFullYear()}-${m}-${day}`;
 }
 
+/* Local date + time (YYYY-MM-DD HH:mm) — never UTC */
+function localDateTime(date = new Date()) {
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${date.getFullYear()}-${m}-${day} ${hh}:${mm}`;
+}
+
+function formatCompletionTimestamp(settings, now = new Date()) {
+  const fmt =
+    (settings && settings.completionTimestampFormat) ||
+    DEFAULT_SETTINGS.completionTimestampFormat;
+  if (fmt === "off") return null;
+  if (fmt === "date") {
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const day = String(now.getDate()).padStart(2, "0");
+    return `${now.getFullYear()}-${m}-${day}`;
+  }
+  return localDateTime(now);
+}
+
 /* Strip the common indentation of sub-item lines so they render as a list */
 function dedent(lines) {
   const indents = lines
@@ -131,26 +154,44 @@ function parseTaskLine(raw) {
   let text = raw;
   let date = null;
   let person = null;
+  let completedAt = null;
 
-  const dateMatch = raw.match(/📅\s*(\d{4}-\d{2}-\d{2})/);
+  const completedMatch = text.match(
+    /✅\s*(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)/
+  );
+  if (completedMatch) {
+    completedAt = completedMatch[1].replace(/\s+/, " ");
+  }
+
+  const dateMatch = text.match(/📅\s*(\d{4}-\d{2}-\d{2})/);
   if (dateMatch) {
     date = dateMatch[1];
-    text = text.replace(/\s*📅\s*\d{4}-\d{2}-\d{2}/, "").trim();
   }
 
-  const personMatch = raw.match(/👤\s*(.+?)(?:\s*📅|$)/);
+  const personMatch = text.match(/👤\s*(.+?)(?=\s*(?:📅|✅)|$)/);
   if (personMatch) {
     person = personMatch[1].trim();
-    text = text.replace(/\s*👤\s*.+?(?=\s*📅|$)/, "").trim();
   }
 
-  return { text, date, person };
+  if (personMatch) {
+    text = text.replace(/\s*👤\s*.+?(?=\s*(?:📅|✅)|$)/, "");
+  }
+  if (dateMatch) {
+    text = text.replace(/\s*📅\s*\d{4}-\d{2}-\d{2}/, "");
+  }
+  if (completedMatch) {
+    text = text.replace(/\s*✅\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?/, "");
+  }
+  text = text.trim();
+
+  return { text, date, person, completedAt };
 }
 
 function formatTaskLine(task) {
   let line = `- [${task.done ? "x" : " "}] ${task.text}`;
   if (task.person) line += ` 👤 ${task.person}`;
   if (task.date) line += ` 📅 ${task.date}`;
+  if (task.completedAt) line += ` ✅ ${task.completedAt}`;
   return line;
 }
 
@@ -241,6 +282,7 @@ function docToData(doc) {
       done: task.done,
       date: task.date,
       person: task.person,
+      completedAt: task.completedAt,
       children: task.children,
     }));
   }
@@ -345,13 +387,20 @@ function touchTask(task, onlyDone) {
 }
 
 const ops = {
-  add(doc, tag, { text, done, date, person }) {
+  add(doc, tag, { text, done, date, person, completedAt }, settings, now) {
+    const isDone = !!done;
+    const resolvedCompletedAt = isDone
+      ? completedAt !== undefined
+        ? completedAt
+        : formatCompletionTimestamp(settings, now)
+      : null;
     const task = {
       kind: "task",
       text,
-      done: !!done,
+      done: isDone,
       date: date || null,
       person: person || null,
+      completedAt: resolvedCompletedAt,
       children: [],
     };
     touchTask(task, false);
@@ -361,10 +410,12 @@ const ops = {
     const { section, task } = findTask(doc, tag, index, expectText);
     detachTask(section, task);
   },
-  toggle(doc, tag, index, expectText) {
+  toggle(doc, tag, index, expectText, settings, now) {
     const { task } = findTask(doc, tag, index, expectText);
+    const prevCompletedAt = task.completedAt;
     task.done = !task.done;
-    touchTask(task, true);
+    task.completedAt = task.done ? formatCompletionTimestamp(settings, now) : null;
+    touchTask(task, task.completedAt === prevCompletedAt);
   },
   updateText(doc, tag, index, expectText, newText) {
     const { task } = findTask(doc, tag, index, expectText);
@@ -385,18 +436,36 @@ const ops = {
       lastSection.items.splice(lastSection.items.indexOf(last.task) + 1, 0, task);
     }
   },
-  move(doc, fromTag, index, toTag, expectText, meta, settings) {
+  move(doc, fromTag, index, toTag, expectText, meta, settings, now) {
     const { section, task } = findTask(doc, fromTag, index, expectText);
-    const before = { done: task.done, date: task.date, person: task.person };
+    const before = {
+      done: task.done,
+      date: task.date,
+      person: task.person,
+      completedAt: task.completedAt,
+    };
 
-    if (toTag === "eliminate" && settings.autoCompleteEliminate) task.done = true;
-    if (fromTag === "eliminate" && settings.autoCompleteEliminate) task.done = false;
+    if (toTag === "eliminate" && settings.autoCompleteEliminate) {
+      if (!task.done) {
+        task.done = true;
+        task.completedAt = formatCompletionTimestamp(settings, now);
+      }
+    }
+    if (fromTag === "eliminate" && settings.autoCompleteEliminate) {
+      if (task.done) {
+        task.done = false;
+        task.completedAt = null;
+      }
+    }
     if (fromTag === "schedule" && toTag !== "schedule") task.date = null;
     if (fromTag === "delegate" && toTag !== "delegate") task.person = null;
     if (meta && meta.date) task.date = meta.date;
     if (meta && meta.person) task.person = meta.person;
 
-    const fieldsChanged = task.date !== before.date || task.person !== before.person;
+    const fieldsChanged =
+      task.date !== before.date ||
+      task.person !== before.person ||
+      task.completedAt !== before.completedAt;
     if (fieldsChanged) touchTask(task, false);
     else if (task.done !== before.done) touchTask(task, true);
 
@@ -1294,6 +1363,15 @@ class EisenhowerView extends ItemView {
       badge.createSpan({ text: task.person });
     }
 
+    if (task.done && task.completedAt) {
+      const badge = topRow.createSpan({
+        cls: "task-badge badge-completed",
+        attr: { title: `Completed ${task.completedAt}` },
+      });
+      setIcon(badge.createSpan({ cls: "eisenhower-icon" }), "check-circle");
+      badge.createSpan({ text: this.formatCompletedAt(task.completedAt) });
+    }
+
     const addMoveItems = (menu) => {
       for (const q of QUADRANTS) {
         if (q.tag === quadrant) continue;
@@ -1418,6 +1496,12 @@ class EisenhowerView extends ItemView {
     const [y, m, d] = dateStr.split("-");
     return `${months[parseInt(m) - 1]} ${parseInt(d)}, ${y}`;
   }
+
+  formatCompletedAt(completedAt) {
+    const [datePart, timePart] = completedAt.split(" ");
+    const formattedDate = this.formatDate(datePart);
+    return timePart ? `${formattedDate} · ${timePart}` : formattedDate;
+  }
 }
 
 /* ── Settings Tab ── */
@@ -1461,6 +1545,27 @@ class EisenhowerSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.autoCompleteEliminate)
           .onChange(async (value) => {
             this.plugin.settings.autoCompleteEliminate = value;
+            await this.plugin.saveSettings();
+            this.plugin.refreshViews();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Completion timestamp")
+      .setDesc(
+        "Record local completion date/time in the markdown file when a task is marked done."
+      )
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("datetime", "Date & time (YYYY-MM-DD HH:mm)")
+          .addOption("date", "Date only (YYYY-MM-DD)")
+          .addOption("off", "Off")
+          .setValue(
+            this.plugin.settings.completionTimestampFormat ||
+              DEFAULT_SETTINGS.completionTimestampFormat
+          )
+          .onChange(async (value) => {
+            this.plugin.settings.completionTimestampFormat = value;
             await this.plugin.saveSettings();
             this.plugin.refreshViews();
           })
@@ -1580,9 +1685,20 @@ class EisenhowerMatrixPlugin extends Plugin {
     if (path === target || oldPath === target) this.refreshViews();
   }
 
-  addTask(quadrant, text, done, meta) {
+  addTask(quadrant, text, done, meta = {}) {
     return this.mutate((doc) =>
-      ops.add(doc, quadrant, { text, done, date: meta.date, person: meta.person })
+      ops.add(
+        doc,
+        quadrant,
+        {
+          text,
+          done,
+          date: meta.date,
+          person: meta.person,
+          completedAt: meta.completedAt,
+        },
+        this.settings
+      )
     );
   }
 
@@ -1591,7 +1707,9 @@ class EisenhowerMatrixPlugin extends Plugin {
   }
 
   toggleTask(quadrant, index, expectText) {
-    return this.mutate((doc) => ops.toggle(doc, quadrant, index, expectText));
+    return this.mutate((doc) =>
+      ops.toggle(doc, quadrant, index, expectText, this.settings)
+    );
   }
 
   updateTaskText(quadrant, index, expectText, newText) {
@@ -1614,6 +1732,18 @@ class EisenhowerMatrixPlugin extends Plugin {
 }
 
 /* Exposed for tests */
-EisenhowerMatrixPlugin.model = { parseDoc, serializeDoc, docToData, skeletonMarkdown, ops, ConflictError };
+EisenhowerMatrixPlugin.model = {
+  parseDoc,
+  serializeDoc,
+  docToData,
+  skeletonMarkdown,
+  ops,
+  ConflictError,
+  parseTaskLine,
+  formatTaskLine,
+  localDateTime,
+  formatCompletionTimestamp,
+  DEFAULT_SETTINGS,
+};
 
 module.exports = EisenhowerMatrixPlugin;
